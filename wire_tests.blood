@@ -1,0 +1,181 @@
+/// Conformance tests. The `version` and `verack` envelopes were captured live
+/// from a Bitcoin mainnet node (protocol 70016, `/Satoshi:25.1.0/`) on
+/// 2026-12-30; the headers payload is built from the real genesis and block 1
+/// headers.
+///
+/// Run: `blood test`
+namespace blood_wire
+
+const GENESIS: str = "0100000000000000000000000000000000000000000000000000000000000000000000003ba3edfd7a7b12b27ac72c3e67768f617fc81bc3888a51323a9fb8aa4b1e5e4a29ab5f49ffff001d1dac2b7c"
+const BLOCK_1: str = "010000006fe28c0ab6f1b372c1a6a246ae63f74f931e8365e15a089c68d6190000000000982051fd1e4ba744bbbe680e1fee14677ba1a3c3540bf7b1cdb606e857233e0e61bc6649ffff001d01e36299"
+const CAPTURED_VERSION: str = "f9beb4d976657273696f6e000000000066000000f93ed7bd801101000d040000000000005ad4346b0000000000000000000000000000000000000000000000000000000000000d04000000000000000000000000000000000000000000000000efd6edc712f519b1102f5361746f7368693a32352e312e302f0ffd0e0001"
+const CAPTURED_VERACK: str = "f9beb4d976657261636b000000000000000000005df6e0e2"
+
+fn bytes(hex: str) -> Vec<u8> fails { std.Malformed } {
+    std.enc.hex_decode_vec(hex)?
+}
+
+fn h32(hex: str) -> [u8; 32] fails { std.Malformed } {
+    let v = std.enc.hex_decode_vec(hex)?
+    let out: [u8; 32] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    for i in 0..32u64 {
+        out[i] = v[i]
+    }
+    out
+}
+
+test "a version message captured from a live mainnet node decodes" {
+    let m = decode_message(MAINNET_MAGIC, bytes(CAPTURED_VERSION)?)?
+    assert m.command == "version"
+    assert m.payload.len() == 102u64
+    assert m.consumed == 126u64
+    let v = decode_version(m.payload)?
+    assert v.version == 70016u32
+    assert v.services == 1037u64
+    assert v.timestamp == 1798624346u64
+    assert v.nonce == 12761500480143480559u64
+    assert v.user_agent == "/Satoshi:25.1.0/"
+    assert v.start_height == 982287u32
+    assert v.relay
+}
+
+test "a verack message captured from a live mainnet node decodes" {
+    let m = decode_message(MAINNET_MAGIC, bytes(CAPTURED_VERACK)?)?
+    assert m.command == "verack"
+    assert m.payload.len() == 0u64
+    assert m.consumed == 24u64
+}
+
+test "varint round-trips and matches the CompactSize encoding" {
+    let cases: [u64] = [0u64, 1u64, 252u64, 253u64, 254u64, 255u64, 65535u64, 65536u64, 4294967295u64, 4294967296u64, 18446744073709551615u64]
+    for n in cases {
+        let buf: Vec<u8> = []
+        push_varint(mut buf, n)
+        let v = read_varint(buf, 0)?
+        assert varint_value(v) == n
+        assert varint_size(v) == buf.len()
+    }
+    // Canonical byte patterns from the CompactSize spec.
+    let b1: Vec<u8> = []
+    push_varint(mut b1, 252u64)
+    assert std.enc.hex_str(b1) == "fc"
+    let b2: Vec<u8> = []
+    push_varint(mut b2, 253u64)
+    assert std.enc.hex_str(b2) == "fdfd00"
+    let b3: Vec<u8> = []
+    push_varint(mut b3, 65536u64)
+    assert std.enc.hex_str(b3) == "fe00000100"
+}
+
+test "message framing round-trips with the correct checksum" {
+    let payload = std.bytes.of_str("hello blood")
+    let wire = encode_message(MAINNET_MAGIC, "ping", payload)?
+    assert wire.len() == HEADER_LEN + 11u64
+    let c = checksum(payload)
+    assert wire[20] == c[0]
+    assert wire[21] == c[1]
+    assert wire[22] == c[2]
+    assert wire[23] == c[3]
+    let m = decode_message(MAINNET_MAGIC, wire)?
+    assert m.command == "ping"
+    assert std.enc.hex_str(m.payload) == std.enc.hex_str(payload)
+    assert m.consumed == wire.len()
+}
+
+test "getheaders round-trips with real locator hashes" {
+    let loc: Vec<[u8; 32]> = []
+    loc.push(h32("6fe28c0ab6f1b372c1a6a246ae63f74f931e8365e15a089c68d6190000000000")?)
+    loc.push(h32("0000000000000000000000000000000000000000000000000000000000000000")?)
+    let stop: [u8; 32] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let payload = encode_getheaders(70016u32, loc, stop)
+    let g = decode_getheaders(payload)?
+    assert g.version == 70016u32
+    assert g.locator.len() == 2u64
+    assert g.stop == stop
+}
+
+test "headers payload with the real genesis and block 1 headers round-trips" {
+    let g = bytes(GENESIS)?
+    let b1 = bytes(BLOCK_1)?
+    let gh: [u8; 80] = [0u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let bh: [u8; 80] = [0u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    for i in 0..80u64 {
+        gh[i] = g[i]
+        bh[i] = b1[i]
+    }
+    let list: Vec<[u8; 80]> = []
+    list.push(gh)
+    list.push(bh)
+    let payload = encode_headers(list)
+    assert payload[0] == 2u8
+    let parsed = decode_headers(payload)?
+    assert parsed.len() == 2u64
+    assert parsed[0] == gh
+    assert parsed[1] == bh
+    // A non-zero transaction count in a headers payload is refused.
+    let bad = payload.clone()
+    bad[81] = 1u8
+    let refused = try { let _v = decode_headers(bad)?; false }
+        catch { Error.UnexpectedTxCount { count } => count == 1u64,
+                Error.Truncated { .. } => false, Error.BadMagic => false, Error.BadChecksum => false,
+                Error.BadCommand => false, Error.TooLarge { .. } => false }
+    assert refused
+}
+
+test "inv payload round-trips" {
+    let items: Vec<InvItem> = []
+    items.push(InvItem { kind: INV_BLOCK, hash: h32("6fe28c0ab6f1b372c1a6a246ae63f74f931e8365e15a089c68d6190000000000")? })
+    items.push(InvItem { kind: INV_WITNESS_BLOCK, hash: h32("4860eb18bf1b1620e37e9490fc8a427514416fd75159ab86688e9a8300000000")? })
+    let payload = encode_inv(items)
+    let parsed = decode_inv(payload)?
+    assert parsed.len() == 2u64
+    assert parsed[0].kind == INV_BLOCK
+    assert parsed[1].kind == INV_WITNESS_BLOCK
+}
+
+test "malformed envelopes are refused" {
+    // Wrong magic.
+    let m1 = try { let _v = decode_message(TESTNET_MAGIC, bytes(CAPTURED_VERACK)?)?; false }
+        catch { Error.BadMagic => true, Error.Truncated { .. } => false, Error.BadChecksum => false,
+                Error.BadCommand => false, Error.TooLarge { .. } => false, Error.UnexpectedTxCount { .. } => false, _ => ? }
+    assert m1
+    // Flipped payload byte: checksum no longer matches.
+    let wire = encode_message(MAINNET_MAGIC, "ping", std.bytes.of_str("hello blood"))?
+    let broken = wire.clone()
+    broken[24] = broken[24] ^ 1u8
+    let m2 = try { let _v = decode_message(MAINNET_MAGIC, broken)?; false }
+        catch { Error.BadChecksum => true, Error.BadMagic => false, Error.Truncated { .. } => false,
+                Error.BadCommand => false, Error.TooLarge { .. } => false, Error.UnexpectedTxCount { .. } => false }
+    assert m2
+    // Declared length beyond the buffer.
+    let short = encode_message(MAINNET_MAGIC, "ping", std.bytes.of_str("hello blood"))?
+    let m3 = try { let _v = decode_message(MAINNET_MAGIC, short.slice(0, 30))?; false }
+        catch { Error.Truncated { .. } => true, Error.BadMagic => false, Error.BadChecksum => false,
+                Error.BadCommand => false, Error.TooLarge { .. } => false, Error.UnexpectedTxCount { .. } => false }
+    assert m3
+}
+
+test "version payload round-trips through encode and decode" {
+    let v = Version {
+        version: PROTOCOL_VERSION,
+        services: 1037u64,
+        timestamp: 1798624346u64,
+        addr_recv: NetAddr { services: 1037u64, ip: [0u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], port: 8333u16 },
+        addr_send: NetAddr { services: 0u64, ip: [0u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], port: 0u16 },
+        nonce: 42u64,
+        user_agent: "/blood_wire:0.1.0/",
+        start_height: 982287u32,
+        relay: true,
+    }
+    let payload = encode_version(v)
+    let d = decode_version(payload)?
+    assert d.version == PROTOCOL_VERSION
+    assert d.services == 1037u64
+    assert d.timestamp == 1798624346u64
+    assert d.nonce == 42u64
+    assert d.user_agent == "/blood_wire:0.1.0/"
+    assert d.start_height == 982287u32
+    assert d.relay
+    assert d.addr_recv.port == 8333u16
+    assert d.addr_recv.services == 1037u64
+}
